@@ -1,0 +1,129 @@
+{
+  "spacing_m": 100.0,
+  "reference_K_m_s": 0.125,
+  "effective_porosity": 0.25,
+  "reference_well_head_m": 98.36901121304791,
+  "closed_south": {
+    "endpoint": "east boundary",
+    "travel_years": 22.584686060514304,
+    "path_km": 20.044274955638866,
+    "end_x_km": 19.999999999999996,
+    "end_y_km": 0.2866079473986758
+  },
+  "reference": {
+    "endpoint": "municipal intake",
+    "travel_years": 4.1101937194751965,
+    "path_km": 11.826604651158851,
+    "end_x_km": 9.894218668786602,
+    "end_y_km": -7.602807272633072e-16
+  },
+  "darcy_equivalent_reference_years": 16.440774877900786,
+  "well_head_cases": {
+    "reference": {
+      "head_m": 98.36901121304791,
+      "endpoint": "municipal intake",
+      "travel_years": 4.1101937194751965,
+      "path_km": 11.826604651158851,
+      "end_x_km": 9.894218668786602,
+      "end_y_km": -7.602807272633072e-16
+    },
+    "higher": {
+      "head_m": 99.36901121304791,
+      "endpoint": "municipal intake",
+      "travel_years": 7.2970251700466555,
+      "path_km": 12.252037206031327,
+      "end_x_km": 10.475964870712508,
+      "end_y_km": 1.9539925233402755e-16
+    },
+    "lower": {
+      "head_m": 97.36901121304791,
+      "endpoint": "municipal intake",
+      "travel_years": 2.9231075964644684,
+      "path_km": 11.680618403172762,
+      "end_x_km": 9.718983746782312,
+      "end_y_km": 1.461053500406706e-16
+    }
+  },
+  "combined_head_K_range_years": [
+    1.8269422477902926,
+    18.242562925116637
+  ],
+  "alternative_porosity": {
+    "effective_porosity": 0.2,
+    "endpoint": "municipal intake",
+    "travel_years": 3.2881547879065742,
+    "path_km": 11.826604333638759,
+    "end_x_km": 9.894218607232036,
+    "end_y_km": -3.552713678800501e-17
+  },
+  "linear_side_extrapolation": {
+    "endpoint": "municipal intake",
+    "travel_years": 5.0793719364829375,
+    "path_km": 12.6684561299798,
+    "end_x_km": 10.337196893771889,
+    "end_y_km": 2.6858515411731787e-15
+  },
+  "linear_side_extrapolation_closed_south": {
+    "endpoint": "east boundary",
+    "travel_years": 15.978772581825924,
+    "path_km": 18.054148414817913,
+    "end_x_km": 20.0,
+    "end_y_km": 9.924405071070161
+  },
+  "validation": {
+    "uniform_head_max_error_m": 2.560796019679401e-11,
+    "uniform_northing_drift_m": 3.4033291740342975e-09,
+    "uniform_time_exact_yr": 1.109083073491013,
+    "uniform_time_model_yr": 1.1090830734913866,
+    "uniform_time_relative_error": 3.368416656712725e-13,
+    "measured_potential_max_error_m2_s2": 1.1368683772161603e-13,
+    "conductivity_runs": {
+      "0.05": {
+        "endpoint": "municipal intake",
+        "travel_years": 10.275479185723306,
+        "path_km": 11.82660168203893,
+        "end_x_km": 9.89421769200873,
+        "end_y_km": 4.725109192804666e-16
+      },
+      "0.125": {
+        "endpoint": "municipal intake",
+        "travel_years": 4.1101937194751965,
+        "path_km": 11.826604651158851,
+        "end_x_km": 9.894218668786602,
+        "end_y_km": -7.602807272633072e-16
+      },
+      "0.2": {
+        "endpoint": "municipal intake",
+        "travel_years": 2.5688705126388482,
+        "path_km": 11.826603278394945,
+        "end_x_km": 9.894218801819532,
+        "end_y_km": 3.0553337637684306e-16
+      }
+    },
+    "mesh_spacing_m": {
+      "200": {
+        "endpoint": "municipal intake",
+        "travel_years": 4.105329596058081,
+        "path_km": 11.819107534781057,
+        "end_x_km": 9.882938608741501,
+        "end_y_km": -3.6237679523765107e-16
+      },
+      "100": {
+        "endpoint": "municipal intake",
+        "travel_years": 4.1101937194751965,
+        "path_km": 11.826604651158851,
+        "end_x_km": 9.894218668786602,
+        "end_y_km": -7.602807272633072e-16
+      },
+      "50": {
+        "endpoint": "municipal intake",
+        "travel_years": 4.112800005595127,
+        "path_km": 11.830685557113005,
+        "end_x_km": 9.900067506136061,
+        "end_y_km": 4.884981308350689e-17
+      }
+    },
+    "base_to_fine_relative_time_change": 0.0006341029882803717,
+    "half_step_relative_time_change": 1.1056380013751976e-06
+  }
+}

@@ -1,0 +1,602 @@
+"""CLIMATE 410 Lab 5 | Groundwater contamination
+
+All seven well measurements are included below. The script writes two figures
+and a numerical summary to lab05_results beside this file.
+
+The assignment supplies the well measurements, conductivity range and map.
+The intake head, effective porosity and boundary conditions are assumptions
+that are tested in the sensitivity analysis.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import json
+
+import matplotlib
+matplotlib.use("Agg")  # Save figures to disk when running from VS Code.
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+import numpy as np
+from scipy.integrate import solve_ivp
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import spsolve
+
+# 1. Measurements, model parameters and output location
+
+
+# Table 1 of the handout. Each row gives (northing in km, potential in m²/s²).
+# The west wells are at x = 0 km and the east wells are at x = 20 km.
+WEST_WELLS = np.array([(0, 967), (3, 985), (6, 1000), (8, 990)], dtype=float)
+EAST_WELLS = np.array([(1, 965), (4, 995), (9, 970)], dtype=float)
+
+METRES_PER_KM = 1000.0
+GRAVITY = 9.81
+SECONDS_PER_YEAR = 365.25 * 86400
+
+# Coordinates read from Figure 1 of the handout. The calculation uses metres.
+WIDTH = 20 * METRES_PER_KM
+HEIGHT = 10 * METRES_PER_KM
+SOURCE = (2.5 * METRES_PER_KM, 7.5 * METRES_PER_KM)
+
+# Interpret the well symbol as a collecting segment on the southern boundary.
+INTAKE = (7 * METRES_PER_KM, 15 * METRES_PER_KM)
+
+# Hydraulic conductivity in m/s. The reference value is the assigned midpoint.
+K_MIN, K_MAX = 0.05, 0.20
+K_REFERENCE = (K_MIN + K_MAX) / 2
+
+# Effective porosity is not specified in the handout. Test two assumed values.
+POROSITY = 0.25
+ALTERNATIVE_POROSITY = 0.20
+
+# Use the lowest measured potential as a benchmark for the unmeasured intake
+# head. Dividing potential by g converts m²/s² to metres of hydraulic head.
+REFERENCE_HEAD = min(WEST_WELLS[:, 1].min(), EAST_WELLS[:, 1].min()) / GRAVITY
+HEAD_OFFSET = 1.0  # Test intake heads 1 m above and below the reference.
+
+GRID_SPACING = 100.0
+GRID_TESTS = (2 * GRID_SPACING, GRID_SPACING, GRID_SPACING / 2)
+PATH_STEP_FRACTION = 0.5  # Maximum tracking step as a fraction of grid spacing.
+MIN_GRADIENT = 1e-12      # Stop where the flow direction becomes undefined.
+
+OUT = Path(__file__).resolve().parent / "lab05_results"
+
+# 2. Objects used to store a groundwater field and a particle track
+
+@dataclass
+class Field:
+    """A regular grid of hydraulic head and its downhill gradient."""
+    x: np.ndarray
+    y: np.ndarray
+    head: np.ndarray
+    downhill: np.ndarray
+    well_head: float | None
+
+
+@dataclass
+class Track:
+    """One particle path, with coordinates in metres and elapsed time in years."""
+    x: np.ndarray
+    y: np.ndarray
+    years: float
+    length: float
+    endpoint: str
+
+    def record(self):
+        """Return the endpoint, path length and travel time for the JSON summary."""
+        return {
+            "endpoint": self.endpoint,
+            "travel_years": float(self.years),
+            "path_km": float(self.length / METRES_PER_KM),
+            "end_x_km": float(self.x[-1] / METRES_PER_KM),
+            "end_y_km": float(self.y[-1] / METRES_PER_KM),
+        }
+
+# 3. Boundary conditions and finite-difference groundwater solver
+
+def side_profile(y, wells, extrapolate=False):
+    """Return boundary heads in metres at the grid northings y.
+
+    Interpolate linearly between the supplied wells. Outside the measured
+    interval, the reference model holds the nearest observation constant.
+    The alternative model extends the slope between the two nearest wells.
+    """
+    positions = wells[:, 0] * METRES_PER_KM
+    heads = wells[:, 1] / GRAVITY
+    values = np.interp(y, positions, heads)
+
+    if extrapolate:
+        for endpoint, neighbor, outside in [
+            (0, 1, y < positions[0]),
+            (-1, -2, y > positions[-1]),
+        ]:
+            slope = (
+                (heads[endpoint] - heads[neighbor])
+                / (positions[endpoint] - positions[neighbor])
+            )
+            values[outside] = heads[endpoint] + slope * (y[outside] - positions[endpoint])
+
+    return values
+
+
+def solve_head(dx, west_head, east_head, well_head=None):
+    """Solve the steady 2-D groundwater equation, ∇²h = 0.
+
+    dx is the grid spacing in metres. west_head and east_head give the
+    prescribed heads along the two side boundaries. If well_head is supplied,
+    the southern intake segment is held at that head. Return a Field containing
+    the solved head and its downhill gradient.
+    """
+    nx = round(WIDTH / dx) + 1
+    ny = round(HEIGHT / dx) + 1
+
+    if not (np.isclose((nx - 1) * dx, WIDTH) and np.isclose((ny - 1) * dx, HEIGHT)):
+        raise ValueError("Choose a grid spacing that exactly divides both map dimensions.")
+
+    x = np.arange(nx) * dx
+    y = np.arange(ny) * dx
+
+    # Give every grid point an index in the linear system. The 2-D head grid
+    # can then be solved as a vector and reshaped back into a map.
+    node = np.arange(nx * ny).reshape(ny, nx)
+
+    # Fix the heads along the observed west and east boundaries.
+    fixed = np.zeros((ny, nx), dtype=bool)
+    fixed[:, [0, -1]] = True
+
+    rhs = np.zeros((ny, nx))
+    rhs[:, 0] = west_head
+    rhs[:, -1] = east_head
+
+    # In the active-intake case, also prescribe head along the mapped segment.
+    intake_nodes = (x >= INTAKE[0]) & (x <= INTAKE[1])
+    if well_head is not None:
+        fixed[0, intake_nodes] = True
+        rhs[0, intake_nodes] = well_head
+
+    # At an interior node, 4*h equals the sum of the four neighboring heads.
+    # At a no-flow north or south edge, mirror the missing neighbor back into
+    # the domain. That makes the normal head gradient zero at the boundary.
+    j, i = np.where(~fixed)
+    free = node[j, i]
+    known = node[fixed]
+
+    north = node[np.where(j == ny - 1, j - 1, j + 1), i]
+    south = node[np.where(j == 0, j + 1, j - 1), i]
+
+    rows = np.concatenate([known, free, free, free, free, free])
+    cols = np.concatenate([known, free, free - 1, free + 1, north, south])
+
+    # Fixed-head rows have one unit diagonal. Free rows contain the five-point
+    # stencil: 4 at the center and -1 for each of the four neighbors.
+    values = np.concatenate([
+        np.ones(known.size),
+        np.full(free.size, 4.0),
+        -np.ones(4 * free.size),
+    ])
+
+    matrix = coo_matrix(
+        (values, (rows, cols)), shape=(nx * ny, nx * ny)
+    ).tocsr()
+    head = spsolve(matrix, rhs.ravel()).reshape(ny, nx)
+
+    # NumPy returns the row (y) derivative first. Groundwater flows toward
+    # lower head, so the downhill vector is (-dh/dx, -dh/dy).
+    dh_dy, dh_dx = np.gradient(head, dx, edge_order=2)
+    dh_dy[-1, 1:-1] = 0.0
+    dh_dy[0, ~fixed[0]] = 0.0
+    downhill = np.stack([-dh_dx, -dh_dy], axis=-1)
+
+    return Field(x, y, head, downhill, well_head)
+
+
+def make_field(dx, well_head=None, extrapolate=False):
+    """Build a Field at spacing dx using the seven measured side wells."""
+    y = np.arange(round(HEIGHT / dx) + 1) * dx
+    west_head = side_profile(y, WEST_WELLS, extrapolate)
+    east_head = side_profile(y, EAST_WELLS, extrapolate)
+    return solve_head(dx, west_head, east_head, well_head)
+
+# 4. Track the contaminant along the groundwater flow path
+
+def gradient_at(field, xpos, ypos):
+    """Interpolate the downhill gradient at a particle position in metres."""
+    dx = field.x[1] - field.x[0]
+
+    # Locate the grid cell containing the particle. Clipping allows the
+    # integrator to evaluate a trial step while locating a boundary crossing.
+    fx = float(np.clip(xpos / dx, 0, len(field.x) - 1))
+    fy = float(np.clip(ypos / dx, 0, len(field.y) - 1))
+    i = min(int(fx), len(field.x) - 2)
+    j = min(int(fy), len(field.y) - 2)
+
+    # Weight the four surrounding gradient vectors by position within the cell.
+    wx, wy = fx - i, fy - j
+    g = field.downhill
+    return (
+        (1 - wy) * ((1 - wx) * g[j, i] + wx * g[j, i + 1])
+        + wy * ((1 - wx) * g[j + 1, i] + wx * g[j + 1, i + 1])
+    )
+
+
+def trace(field, conductivity=K_REFERENCE, porosity=POROSITY,
+          step_fraction=PATH_STEP_FRACTION):
+    """Follow a particle from SOURCE and return its path, endpoint and time.
+
+    The independent variable s is distance traveled in metres. The downhill
+    unit vector gives the direction of travel. Pore-water speed is
+    K * |grad h| / porosity, so its reciprocal gives travel time per metre.
+    """
+    if conductivity <= 0 or not 0 < porosity <= 1:
+        raise ValueError("K must be positive and effective porosity must be in (0, 1].")
+
+    dx = field.x[1] - field.x[0]
+
+    def derivatives(s, state):
+        # Integrate x, y and elapsed years together along the path.
+        downhill = gradient_at(field, state[0], state[1])
+        magnitude = max(np.linalg.norm(downhill), MIN_GRADIENT)
+        direction = downhill / magnitude
+        years_per_metre = porosity / (conductivity * magnitude * SECONDS_PER_YEAR)
+        return [direction[0], direction[1], years_per_metre]
+
+    def boundary(s, state):
+        # The distance to the nearest map edge reaches zero at the first exit.
+        x, y, _ = state
+        return min(x, WIDTH - x, y, HEIGHT - y)
+
+    def stagnation(s, state):
+        # Stop if the head gradient is too small to define a flow direction.
+        return np.linalg.norm(gradient_at(field, state[0], state[1])) - MIN_GRADIENT
+
+    for event in (boundary, stagnation):
+        event.terminal = True
+        event.direction = -1
+
+    if stagnation(0, (*SOURCE, 0.0)) <= 0:
+        return Track(np.array([SOURCE[0]]), np.array([SOURCE[1]]),
+                     0.0, 0.0, "stagnation")
+
+    solution = solve_ivp(
+        derivatives,
+        (0, 4 * (WIDTH + HEIGHT)),
+        [*SOURCE, 0.0],
+        events=(boundary, stagnation),
+        max_step=dx * step_fraction,
+        rtol=1e-8,
+        atol=[1e-6, 1e-6, 1e-10],
+    )
+    if not solution.success:
+        raise RuntimeError(solution.message)
+
+    x, y, years = solution.y
+    endpoint = "distance limit"
+
+    if solution.t_events[0].size:
+        edge = int(np.argmin([
+            abs(x[-1]), abs(WIDTH - x[-1]),
+            abs(y[-1]), abs(HEIGHT - y[-1]),
+        ]))
+        endpoint = ["west boundary", "east boundary",
+                    "south boundary", "north boundary"][edge]
+
+        # A southern exit counts as well capture only if it falls inside
+        # the intake segment and that segment is active in this simulation.
+        if edge == 2 and field.well_head is not None and INTAKE[0] <= x[-1] <= INTAKE[1]:
+            endpoint = "municipal intake"
+
+    elif solution.t_events[1].size:
+        endpoint = "stagnation"
+
+    return Track(x, y, years[-1], solution.t[-1], endpoint)
+
+# 5. Validate the head solver, particle tracking and travel times
+
+def validate(reference, reference_track):
+    """Test the reference Field and Track and return diagnostics for summary.json."""
+
+    # Test 1: Set head to decrease uniformly by 1 m per km toward the east.
+    # The exact head is a plane. A particle should travel due east at constant
+    # speed and arrive after distance / speed.
+    slope, h_west = 0.001, 105.0
+    ny = len(reference.y)
+    planar = solve_head(
+        GRID_SPACING,
+        np.full(ny, h_west),
+        np.full(ny, h_west - slope * WIDTH),
+    )
+    analytical = h_west - slope * planar.x[None, :]
+    uniform = trace(planar)
+    exact_time = (
+        (WIDTH - SOURCE[0]) * POROSITY
+        / (K_REFERENCE * slope * SECONDS_PER_YEAR)
+    )
+
+    head_error = float(np.max(np.abs(planar.head - analytical)))
+    drift = float(np.max(np.abs(uniform.y - SOURCE[1])))
+    time_error = float(abs(uniform.years / exact_time - 1))
+
+    assert head_error < 1e-8 and drift < 1e-4 and time_error < 1e-8
+    assert uniform.endpoint == "east boundary"
+
+    # Test 2: Convert the solved side heads back to potential. Interpolation
+    # and unit conversion should reproduce all seven prescribed measurements.
+    misfit = max(
+        np.max(np.abs(
+            np.interp(wells[:, 0] * METRES_PER_KM, reference.y, reference.head[:, col])
+            * GRAVITY - wells[:, 1]
+        ))
+        for wells, col in [(WEST_WELLS, 0), (EAST_WELLS, -1)]
+    )
+    assert misfit < 1e-8
+
+    # Test 3: With fixed boundary heads and uniform conductivity, changing K
+    # changes speed along the same path. The endpoint and K*time should agree.
+    conductivity_runs = {}
+    for k in (K_MIN, K_REFERENCE, K_MAX):
+        run = reference_track if k == K_REFERENCE else trace(reference, k)
+        assert run.endpoint == reference_track.endpoint
+        assert abs(run.x[-1] - reference_track.x[-1]) < 0.1
+        assert abs(run.years * k / (reference_track.years * K_REFERENCE) - 1) < 1e-5
+        conductivity_runs[str(k)] = run.record()
+
+    # Test 4: Solve on 200, 100 and 50 m grids. All three paths should reach
+    # the intake. Refining from 100 to 50 m should change travel time by <2%.
+    refinements = {}
+    for spacing in GRID_TESTS:
+        if spacing == GRID_SPACING:
+            run = reference_track
+        else:
+            run = trace(make_field(spacing, REFERENCE_HEAD))
+
+        assert run.endpoint == reference_track.endpoint
+        refinements[str(int(spacing))] = run.record()
+
+    fine_time = refinements[str(int(min(GRID_TESTS)))]["travel_years"]
+    fine_change = abs(fine_time / reference_track.years - 1)
+    assert fine_change < 0.02
+
+    # Test 5: Keep the same head field but halve the particle tracking step.
+    # The endpoint should agree and travel time should change by <0.1%.
+    half_step = trace(reference, step_fraction=PATH_STEP_FRACTION / 2)
+    step_change = abs(half_step.years / reference_track.years - 1)
+    assert half_step.endpoint == reference_track.endpoint and step_change < 0.001
+
+    return {
+        "uniform_head_max_error_m": head_error,
+        "uniform_northing_drift_m": drift,
+        "uniform_time_exact_yr": exact_time,
+        "uniform_time_model_yr": uniform.years,
+        "uniform_time_relative_error": time_error,
+        "measured_potential_max_error_m2_s2": float(misfit),
+        "conductivity_runs": conductivity_runs,
+        "mesh_spacing_m": refinements,
+        "base_to_fine_relative_time_change": fine_change,
+        "half_step_relative_time_change": step_change,
+    }
+
+# 6. Generate the two figures used in the report
+
+def plot_paths(background, background_track, reference, reference_track):
+    """Save paired maps of the two groundwater fields and their particle paths.
+
+    The upper map has a closed southern boundary. The lower map has an active
+    intake at the reference head. Both maps use the same axes and contours.
+    """
+    blue, orange, purple = "#005D84", "#E69F00", "#7A3E77"
+    fig, axes = plt.subplots(2, 1, figsize=(7.25, 6.75), sharex=True, sharey=True)
+    contour_levels = np.arange(96.0, 104.1, 0.5)
+
+    for ax, f, track, title in zip(
+        axes,
+        (background, reference),
+        (background_track, reference_track),
+        ("A   Southern boundary closed to flow", "B   Intake held at the reference head"),
+    ):
+        ax.set_aspect("equal")
+
+        # Show head contours at 0.5 m intervals. Label whole metres to keep
+        # the observation wells and particle path readable.
+        cs = ax.contour(
+            f.x / METRES_PER_KM, f.y / METRES_PER_KM, f.head,
+            levels=contour_levels, colors="#8498A0", linewidths=0.85,
+        )
+        ax.clabel(cs, levels=[v for v in cs.levels if v.is_integer()],
+                  fmt="%.0f", fontsize=10)
+
+        # Plot observation wells on the two measured boundaries.
+        for wells, xx in [(WEST_WELLS, 0), (EAST_WELLS, WIDTH / METRES_PER_KM)]:
+            ax.scatter(
+                np.full(len(wells), xx), wells[:, 0],
+                color="white", edgecolors="#232D31",
+                s=35, clip_on=False, zorder=5,
+            )
+
+        # Dashed marks the closed intake location. Solid marks the active intake.
+        ax.plot(
+            np.asarray(INTAKE) / METRES_PER_KM, [0, 0],
+            color=purple, lw=4,
+            ls="-" if f.well_head is not None else (0, (2, 2)),
+            clip_on=False,
+        )
+
+        # Plot the path, add a direction arrow, and mark release and first exit.
+        px, py = track.x / METRES_PER_KM, track.y / METRES_PER_KM
+        ax.plot(px, py, color=blue, lw=2.3)
+        p = len(px) // 2
+        ax.annotate(
+            "", (px[p + 1], py[p + 1]), (px[p - 1], py[p - 1]),
+            arrowprops=dict(arrowstyle="-|>", color=blue, lw=1.5, mutation_scale=17),
+        )
+        ax.scatter(
+            *np.asarray(SOURCE) / METRES_PER_KM, marker="*", s=150,
+            color=orange, edgecolors="#584019", linewidth=0.7, zorder=6,
+        )
+        ax.plot(px[-1], py[-1], marker="x", color=blue,
+                ms=8, mew=2, clip_on=False, zorder=6)
+
+        ax.set(
+            xlim=(0, WIDTH / METRES_PER_KM), ylim=(0, HEIGHT / METRES_PER_KM),
+            xticks=np.arange(0, 21, 2), yticks=np.arange(0, 11, 2),
+            ylabel="Northing (km)",
+        )
+        ax.set_title(title, loc="left", fontsize=12, fontweight="bold", pad=6)
+
+    axes[-1].set_xlabel("Easting (km)")
+    handles = [
+        Line2D([], [], marker="o", mfc="white", mec="#232D31", ls="", label="Measured well"),
+        Line2D([], [], marker="*", color=orange, ms=12, ls="", label="Release"),
+        Line2D([], [], color=blue, marker="x", lw=2, label="Path and exit"),
+        Line2D([], [], color=purple, lw=3, label="Intake location"),
+    ]
+    fig.legend(
+        handles=handles, loc="lower center", ncol=4, frameon=False,
+        handlelength=1.5, columnspacing=1.3, bbox_to_anchor=(0.5, 0.004),
+    )
+    fig.subplots_adjust(left=0.10, right=0.97, top=0.95, bottom=0.125, hspace=0.21)
+    fig.savefig(OUT / "01_groundwater_paths.png", dpi=220,
+                bbox_inches="tight", pad_inches=0.1)
+    plt.close(fig)
+
+
+def plot_sensitivity(head_cases):
+    """Save travel time versus conductivity for each intake head that captures the spill."""
+    fig, ax = plt.subplots(figsize=(7.05, 3.7), layout="constrained")
+    ks = np.linspace(K_MIN, K_MAX, 200)
+
+    for label, color, style in [
+        ("higher", "#94672A", "--"),
+        ("reference", "#005D84", "-"),
+        ("lower", "#7A3E77", "-."),
+    ]:
+        well_head, track = head_cases[label]
+        if track.endpoint == "municipal intake":
+            # Each intake head has its own flow path. Along that path, speed
+            # scales with K, so t(K) = reference time * reference K / K.
+            years = track.years * K_REFERENCE / ks
+            ax.plot(ks, years, color=color, ls=style, lw=2.3,
+                    label=f"{well_head:.2f} m ({label})")
+
+    # The dot identifies the reference case at the midpoint of the K range.
+    central = head_cases["reference"][1]
+    if central.endpoint == "municipal intake":
+        ax.plot(K_REFERENCE, central.years, "o", color="#005D84", ms=6)
+
+    ax.set(
+        xlabel="Hydraulic conductivity, K (m/s)", ylabel="Travel time (years)",
+        xlim=(K_MIN, K_MAX), ylim=(0, None),
+        xticks=[K_MIN, 0.075, 0.10, K_REFERENCE, 0.15, 0.175, K_MAX],
+    )
+    ax.legend(title="Assigned intake head", frameon=False, loc="upper right")
+    ax.grid(axis="y", color="#DCE3E5", lw=0.8)
+    ax.spines[["top", "right"]].set_visible(False)
+
+    fig.savefig(OUT / "02_arrival_sensitivity.png", dpi=220,
+                bbox_inches="tight", pad_inches=0.1)
+    plt.close(fig)
+
+
+# 7. Run the experiments, validate them and save the results
+
+def main():
+    """Run all simulations and write both figures and summary.json."""
+    OUT.mkdir(exist_ok=True)
+    plt.rcParams.update({"font.size": 11, "axes.labelsize": 11, "legend.fontsize": 10})
+
+    # Release the same particle into two fields. Comparing their paths shows
+    # whether imposing a head at the municipal intake redirects water to it.
+    background = make_field(GRID_SPACING)
+    reference = make_field(GRID_SPACING, REFERENCE_HEAD)
+    free_track = trace(background)
+    main_track = trace(reference)
+
+    if main_track.endpoint != "municipal intake":
+        raise RuntimeError("The source path misses the intake under the reference conditions.")
+
+    # Check the numerical method before interpreting the arrival times.
+    checks = validate(reference, main_track)
+
+    # The intake head is unmeasured. Shift it by 1 m in both directions to
+    # see how a stronger or weaker gradient changes the path and travel time.
+    head_cases = {"reference": (REFERENCE_HEAD, main_track)}
+    for label, head in [
+        ("higher", REFERENCE_HEAD + HEAD_OFFSET),
+        ("lower", REFERENCE_HEAD - HEAD_OFFSET),
+    ]:
+        field = make_field(GRID_SPACING, head)
+        head_cases[label] = (head, trace(field))
+
+    # Beyond the outermost observation wells, the reference model holds the
+    # nearest measured head constant. Extend the measured slopes instead and
+    # check whether the particle still reaches the active intake.
+    alternative = trace(
+        make_field(GRID_SPACING, REFERENCE_HEAD, extrapolate=True)
+    )
+
+    # Apply the same extrapolation with the southern boundary closed.
+    # Compare with free_track to isolate the effect of extrapolation in that case.
+    passive_alternative = trace(
+        make_field(GRID_SPACING, extrapolate=True)
+    )
+
+    # Only captured particles have a municipal arrival time. Pair the shortest
+    # reference-K time with K_MAX and the longest with K_MIN to obtain the
+    # range across the tested head and conductivity combinations.
+    capture_times = [
+        track.years for _, track in head_cases.values()
+        if track.endpoint == "municipal intake"
+    ]
+    combined_range = [
+        min(capture_times) * K_REFERENCE / K_MAX,
+        max(capture_times) * K_REFERENCE / K_MIN,
+    ]
+
+    # Change only effective porosity from 0.25 to 0.20. The path should stay
+    # fixed and travel time should be 0.20 / 0.25 = 80% of the reference time.
+    porosity_run = trace(reference, porosity=ALTERNATIVE_POROSITY)
+
+    # Store each endpoint together with its time. This distinguishes arrival
+    # at the intake from a particle leaving through a different map boundary.
+    result = {
+        "spacing_m": GRID_SPACING,
+        "reference_K_m_s": K_REFERENCE,
+        "effective_porosity": POROSITY,
+        "reference_well_head_m": REFERENCE_HEAD,
+        "closed_south": free_track.record(),
+        "reference": main_track.record(),
+        "darcy_equivalent_reference_years": main_track.years / POROSITY,
+        "well_head_cases": {
+            label: {"head_m": head, **track.record()}
+            for label, (head, track) in head_cases.items()
+        },
+        "combined_head_K_range_years": combined_range,
+        "alternative_porosity": {
+            "effective_porosity": ALTERNATIVE_POROSITY,
+            **porosity_run.record(),
+        },
+        "linear_side_extrapolation": alternative.record(),
+        "linear_side_extrapolation_closed_south": passive_alternative.record(),
+        "validation": checks,
+    }
+
+    # Recreate the report figures and write the numerical results to disk.
+    plot_paths(background, free_track, reference, main_track)
+    plot_sensitivity(head_cases)
+    with (OUT / "summary.json").open("w", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, allow_nan=False)
+
+    # Print the headline results so they can be checked directly in VS Code.
+    print(
+        f"Reference arrival at x={main_track.x[-1] / METRES_PER_KM:.2f} km: "
+        f"{main_track.years:.2f} years after release."
+    )
+    print(
+        f"Conductivity-only range: "
+        f"{checks['conductivity_runs'][str(K_MAX)]['travel_years']:.2f} to "
+        f"{checks['conductivity_runs'][str(K_MIN)]['travel_years']:.2f} years."
+    )
+    print(f"With a closed southern boundary the particle reaches the {free_track.endpoint}.")
+    print(f"All validation checks passed. Figures and detailed results: {OUT}")
+
+if __name__ == "__main__":
+    main()
